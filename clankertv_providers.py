@@ -62,16 +62,13 @@ _context = (None, None)         # (group index, SSLContext) used last
 
 
 def _tls_context(group):
-    """An SSLContext that trusts one group of authorities. The last one is
-    kept: parsing them again for every request would churn the badge's
-    scarce internal memory."""
+    """An SSLContext that trusts one group of authorities. It is shared by
+    the sources of one poll; fetch_all() frees it afterwards."""
     global _context
     if _context[0] != group:
         import binascii
-        import gc
         import ssl
-        _context = (None, None)
-        gc.collect()            # frees the old one before the new one is built
+        _free_tls()             # the old one, before the new one is built
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.verify_mode = ssl.CERT_REQUIRED
         for cert in roots.GROUPS[group]:
@@ -80,24 +77,40 @@ def _tls_context(group):
     return _context[1]
 
 
+def _free_tls():
+    """Give back what HTTPS took from the badge's scarce internal memory: 7
+    to 15 KB for the context, and about 25 KB for a refused connection.
+    That is outside MicroPython's heap, so it doesn't make a collection
+    happen by itself."""
+    global _context
+    import gc
+    _context = (None, None)
+    gc.collect()
+
+
 async def _wait_for_clock():
     """Set an unset clock from the network, as MicroPythonOS does when it
     joins Wi-Fi; that request can get lost."""
     if _clock_epoch() >= _CLOCK_SET:
         return
     import asyncio
+    _free_tls()                 # the thread needs 16 KB in one piece
     try:
         import _thread
         import mpos.time
         from mpos import TaskManager
+    except ImportError:
+        mpos = None             # not on MicroPythonOS
+    if mpos:
         # The default stack is too small on a badge, and the setting is shared.
         previous = _thread.stack_size(TaskManager.good_stack_size())
         try:
             _thread.start_new_thread(mpos.time.sync_time, ())
+        except Exception as e:
+            logger.warning("no thread for the clock sync: %s", e)
+            mpos.time.sync_time()   # holds up the screen for a moment
         finally:
             _thread.stack_size(previous)
-    except Exception as e:
-        logger.warning("clock sync failed: %s", e)
     for _ in range(_CLOCK_WAIT_S * 5):
         await asyncio.sleep(0.2)
         if _clock_epoch() >= _CLOCK_SET:
@@ -124,7 +137,8 @@ async def _https_request(method, url, headers, body, timeout, user_agent):
             if "certificate" not in reason:
                 raise
             if "trusted CA" in reason:
-                continue        # perhaps another group knows the issuer
+                continue        # perhaps another group knows the issuer;
+                                # _tls_context() clears this attempt away
             if "expired" in reason or "future" in reason:
                 raise CertificateError("%s has a certificate with the wrong dates" % host)
             raise CertificateError("%s has a certificate for another site" % host)
@@ -400,16 +414,20 @@ async def fetch_all(sources):
     core.merge_records. A failing source yields an error record, never an
     exception, so one dead key cannot blank the whole dashboard."""
     results = []
-    for source in sources:
-        try:
-            records = await source.fetch()
-        except Exception as e:
-            logger.warning("%s fetch failed: %s", source.name, e)
-            text = describe_error(e)
-            if not isinstance(e, CertificateError):
-                text = "Network error: " + text
-            records = [core.error_record(source.id, source.name, text)]
-        results.append((source.id, records))
+    try:
+        for source in sources:
+            try:
+                records = await source.fetch()
+            except Exception as e:
+                logger.warning("%s fetch failed: %s", source.name, e)
+                text = describe_error(e)
+                if not isinstance(e, CertificateError):
+                    text = "Network error: " + text
+                records = [core.error_record(source.id, source.name, text)]
+            results.append((source.id, records))
+    finally:                    # also when leaving the app cancels the poll
+        if _context[1] is not None:
+            _free_tls()
     return results
 
 
