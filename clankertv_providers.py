@@ -25,7 +25,6 @@ HTTP_TIMEOUT = 20
 USER_AGENT = "ClankerTV/0.1 (MicroPythonOS)"
 
 CLAUDE_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
-CLAUDE_PROBE_MODEL = "claude-haiku-4-5-20251001"
 # What Clawdmeter's daemon sends; known to be accepted for OAuth tokens.
 CLAUDE_USER_AGENT = "claude-code/2.1.5"
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
@@ -82,6 +81,18 @@ def _loads(data):
     return json.loads(data)
 
 
+def _reply_epoch(headers):
+    """Unix time of a reply: its Date header, or else the badge clock."""
+    now = core.parse_http_date(headers.get("date"))
+    if now is None:
+        import sys
+        import time
+        now = time.time()
+        if sys.platform == "esp32":
+            now += 946684800        # its clock counts from 2000, not 1970
+    return now
+
+
 def describe_error(e):
     """'Timed out' for the empty-message exceptions MicroPython raises for
     connect/read timeouts, otherwise the exception's own text."""
@@ -130,7 +141,9 @@ class BridgeSource(Source):
     name = "Bridge"
 
     def __init__(self, url, secret=None):
-        self.url = url.strip()
+        url = url.strip()
+        # "192.168.1.20:8765/usage" is what people type.
+        self.url = url if "://" in url else "http://" + url
         self.secret = (secret or "").strip()
 
     async def fetch(self):
@@ -140,7 +153,11 @@ class BridgeSource(Source):
         status, _, body = await http_request("GET", self.url, headers)
         if status != 200:
             return [core.error_record(self.id, self.name, _http_error(status, body))]
-        records = core.parse_bridge_payload(_loads(body))
+        try:
+            records = core.parse_bridge_payload(_loads(body))
+        except ValueError:
+            return [core.error_record(self.id, self.name,
+                                      "Not a ClankerTV bridge reply; check the URL")]
         if not records:
             return [core.error_record(self.id, self.name, "Bridge reported no providers")]
         return records
@@ -175,7 +192,7 @@ class ClaudeDirectSource(Source):
             "Content-Type": "application/json",
         }
         body = json.dumps({
-            "model": CLAUDE_PROBE_MODEL,
+            "model": core.CLAUDE_PROBE_MODEL,
             "max_tokens": 1,
             "messages": [{"role": "user", "content": "hi"}],
         })
@@ -183,14 +200,19 @@ class ClaudeDirectSource(Source):
                                                 user_agent=CLAUDE_USER_AGENT)
         # A 429 still carries the utilisation headers: that is exactly the
         # moment the meter matters most.
-        if status != 200 and status != 429:
-            return [core.error_record(self.id, self.name, _http_error(status, data),
-                                      kind="claude")]
+        failed = None
+        if status != 200:
+            failed = core.error_record(
+                self.id, self.name,
+                core.claude_probe_error(status) or _http_error(status, data), kind="claude")
+            if status != 429:
+                return [failed]
         # Reset times are Unix epochs; measure them against the reply's own
         # Date header rather than the badge clock, which may be unset. With
         # no Date header the countdowns are simply omitted.
         now = core.parse_http_date(hdrs.get("date"))
-        return [core.claude_from_headers(hdrs, now, self.id, self.name)]
+        record = core.claude_from_headers(hdrs, now, self.id, self.name)
+        return [record if record["ok"] or failed is None else failed]
 
 
 class OpenRouterSource(Source):
@@ -242,27 +264,27 @@ class XAISource(Source):
 
     async def _get(self, path):
         headers = {"Authorization": "Bearer " + self.key, "Accept": "application/json"}
-        status, _, body = await http_request("GET", XAI_MANAGEMENT_URL + path, headers)
+        status, hdrs, body = await http_request("GET", XAI_MANAGEMENT_URL + path, headers)
         if status != 200:
             raise RuntimeError(_http_error(status, body))
-        return _loads(body)
+        return _loads(body), hdrs
 
     async def fetch(self):
         if not self.team:
             return [core.error_record(self.id, self.name, "xAI team ID missing", kind="xai")]
         base = "/v1/billing/teams/" + self.team
         try:
-            preview = await self._get(base + "/postpaid/invoice/preview")
+            preview, hdrs = await self._get(base + "/postpaid/invoice/preview")
         except Exception as e:
-            return [core.error_record(self.id, self.name, str(e), kind="xai")]
+            return [core.error_record(self.id, self.name, describe_error(e), kind="xai")]
         limits = balance = None
         try:
-            limits = await self._get(base + "/postpaid/spending-limits")
-            balance = await self._get(base + "/prepaid/balance")
+            limits, _ = await self._get(base + "/postpaid/spending-limits")
+            balance, _ = await self._get(base + "/prepaid/balance")
         except Exception as e:
             logger.warning("xAI extras failed: %s", e)
-        import time
-        return [core.xai_from_billing(preview, limits, balance, time.time(), self.id, self.name)]
+        return [core.xai_from_billing(preview, limits, balance, _reply_epoch(hdrs),
+                                      self.id, self.name)]
 
 
 # settings key(s) -> source factory. The first key must be non-empty for the

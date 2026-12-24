@@ -178,6 +178,21 @@ def primary_meter(record):
     return meters[0] if meters else None
 
 
+def headline_meter(record):
+    """The one meter to show when there is room for one: the primary meter,
+    unless another is in the red and fuller. A session at 5% must not hide
+    a weekly limit at 95%."""
+    best = primary_meter(record)
+    if best is None:
+        return None
+    top = best.get("pct") or 0
+    for meter in record.get("meters"):
+        pct = meter.get("pct")
+        if pct is not None and pct > top and level(pct) == 2:
+            best, top = meter, pct
+    return best
+
+
 def merge_records(previous, results, now):
     """Combine one poll's results with the last known records.
 
@@ -337,6 +352,39 @@ def lower_keys(headers):
 
 _CLAUDE_PREFIX = "anthropic-ratelimit-unified-"
 
+# The 1-token request that brings the rate-limit headers back. It has to be
+# a model that a `claude setup-token` token may call from outside Claude
+# Code: claude-haiku-5-5 answered 429 without any usage headers when tried
+# on 2026-12-24. Anthropic only guarantees this one until October 2026, so
+# expect to replace it.
+CLAUDE_PROBE_MODEL = "claude-haiku-4-5-20251001"
+
+
+def claude_probe_error(http_status):
+    """What a failed probe means, or None for the generic HTTP error text."""
+    if http_status == 404:
+        return "Anthropic retired the model used to read your limits; update ClankerTV"
+    if http_status == 429:
+        return "Claude is rate-limiting and sent no usage numbers"
+    return None
+
+
+# Provider status strings, least to most serious.
+_STATUS_RANK = ("allowed", "allowed_warning", "rejected")
+
+
+def worst_status(*statuses):
+    """The most serious of several status strings (None entries ignored)."""
+    worst, worst_rank = None, -1
+    for status in statuses:
+        if not status:
+            continue
+        text = str(status).lower()
+        rank = _STATUS_RANK.index(text) if text in _STATUS_RANK else 0
+        if rank > worst_rank:
+            worst, worst_rank = status, rank
+    return worst
+
 
 def claude_from_headers(headers, now_epoch, pid="claude", name="Claude"):
     """Record from the unified rate-limit headers of a /v1/messages reply.
@@ -365,7 +413,11 @@ def claude_from_headers(headers, now_epoch, pid="claude", name="Claude"):
         weekly = util("7d")
         if weekly is not None:
             meters.append(make_meter("Weekly", weekly, reset("7d"), WINDOW_7D))
-        status = h.get(_CLAUDE_PREFIX + "5h-status") or h.get(_CLAUDE_PREFIX + "status")
+        # Each window has its own status: the weekly limit can be reached
+        # while the session is still "allowed".
+        status = worst_status(h.get(_CLAUDE_PREFIX + "5h-status"),
+                              h.get(_CLAUDE_PREFIX + "7d-status"),
+                              h.get(_CLAUDE_PREFIX + "status"))
         return make_record(pid, name, meters, kind="claude", plan="Subscription",
                            status=status)
 
@@ -415,6 +467,7 @@ def claude_from_usage_api(obj, now_epoch, pid="claude", name="Claude"):
     if not isinstance(obj, dict):
         return None
     meters = []
+    status = None
     for key, label, window in _usage_bucket_keys(obj):
         bucket = obj.get(key)
         if not isinstance(bucket, dict):
@@ -427,6 +480,10 @@ def claude_from_usage_api(obj, now_epoch, pid="claude", name="Claude"):
         if reset_at is not None and now_epoch is not None:
             reset_in = max(0, int(reset_at - now_epoch))
         meters.append(make_meter(label, pct, reset_in, window))
+        # This endpoint has no status field. A full session or weekly bucket
+        # stops everything; a full per-model one only stops that model.
+        if key in ("five_hour", "seven_day") and pct >= 100:
+            status = "rejected"
     extra = obj.get("extra_usage")
     if isinstance(extra, dict) and extra.get("is_enabled"):
         used = _num(extra.get("used_credits"))
@@ -441,7 +498,8 @@ def claude_from_usage_api(obj, now_epoch, pid="claude", name="Claude"):
                 limit=(limit / 100.0) if limit else None, unit="$"))
     if not meters:
         return None
-    return make_record(pid, name, meters, kind="claude", plan="Subscription")
+    return make_record(pid, name, meters, kind="claude", plan="Subscription",
+                       status=status)
 
 
 # Provider status strings that deserve a word in the header.
@@ -459,8 +517,17 @@ def status_text(record):
     return _STATUS_TEXT.get(str(status).lower(), "")
 
 
+_OPENROUTER_LIMITS = {"daily": "Daily limit", "weekly": "Weekly limit",
+                      "monthly": "Monthly limit"}
+
+
 def openrouter_from_key(obj, pid="openrouter", name="OpenRouter"):
-    """Record from OpenRouter's GET /api/v1/key."""
+    """Record from OpenRouter's GET /api/v1/key.
+
+    `usage` is the key's all-time spend, but a key's limit can start again
+    every day, week or month (`limit_reset`), so what counts against the
+    limit is `limit - limit_remaining`.
+    """
     data = obj.get("data") if isinstance(obj, dict) else None
     if not isinstance(data, dict):
         return error_record(pid, name, "Unexpected OpenRouter reply", kind="openrouter")
@@ -468,7 +535,10 @@ def openrouter_from_key(obj, pid="openrouter", name="OpenRouter"):
     limit = _num(data.get("limit"))
     meters = []
     if limit:
-        meters.append(make_meter("Key credit", used=usage, limit=limit, unit="$"))
+        left = _num(data.get("limit_remaining"))
+        used = usage if left is None else max(0.0, limit - left)
+        label = _OPENROUTER_LIMITS.get(data.get("limit_reset"), "Key credit")
+        meters.append(make_meter(label, used=used, limit=limit, unit="$"))
     else:
         meters.append(make_meter("Total spend", used=usage, unit="$"))
     for key, label in (("usage_daily", "Today"), ("usage_weekly", "This week"),
