@@ -18,6 +18,7 @@ import json
 import logging
 
 import clankertv_core as core
+import clankertv_roots as roots
 
 logger = logging.getLogger(__name__)
 
@@ -42,18 +43,99 @@ async def http_request(method, url, headers=None, body=None, timeout=HTTP_TIMEOU
     exchange by twice that, so a stalled body cannot hang the poll.
     """
     import asyncio
+    exchange = _https_request if url.lower().startswith("https:") else _http_request
     return await asyncio.wait_for(
-        _http_request(method, url, headers, body, timeout, user_agent), timeout * 2)
+        exchange(method, url, headers, body, timeout, user_agent), timeout * 2)
 
 
-async def _http_request(method, url, headers, body, timeout, user_agent):
+class CertificateError(Exception):
+    """The server could not prove who it is, so nothing was sent to it."""
+
+
+# Certificates have dates, so checking one takes a clock that is roughly
+# right. A badge without a battery-backed clock boots in the year 2000.
+_CLOCK_SET = 1796083200         # 2026-12-01: earlier than this is unset
+_CLOCK_WAIT_S = 10
+
+_group_for = {}                 # host -> index of the roots.GROUPS that worked
+_context = (None, None)         # (group index, SSLContext) used last
+
+
+def _tls_context(group):
+    """An SSLContext that trusts one group of authorities. The last one is
+    kept: parsing them again for every request would churn the badge's
+    scarce internal memory."""
+    global _context
+    if _context[0] != group:
+        import binascii
+        import gc
+        import ssl
+        _context = (None, None)
+        gc.collect()            # frees the old one before the new one is built
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        for cert in roots.GROUPS[group]:
+            ctx.load_verify_locations(cadata=binascii.a2b_base64(cert.encode()))
+        _context = (group, ctx)
+    return _context[1]
+
+
+async def _wait_for_clock():
+    """Set an unset clock from the network, as MicroPythonOS does when it
+    joins Wi-Fi; that request can get lost."""
+    if _clock_epoch() >= _CLOCK_SET:
+        return
+    import asyncio
+    try:
+        import _thread
+        import mpos.time
+        from mpos import TaskManager
+        # The default stack is too small on a badge, and the setting is shared.
+        previous = _thread.stack_size(TaskManager.good_stack_size())
+        try:
+            _thread.start_new_thread(mpos.time.sync_time, ())
+        finally:
+            _thread.stack_size(previous)
+    except Exception as e:
+        logger.warning("clock sync failed: %s", e)
+    for _ in range(_CLOCK_WAIT_S * 5):
+        await asyncio.sleep(0.2)
+        if _clock_epoch() >= _CLOCK_SET:
+            return
+    raise CertificateError("The clock is not set yet, so the connection can't be checked")
+
+
+async def _https_request(method, url, headers, body, timeout, user_agent):
+    """_http_request() to a server whose certificate checks out.
+
+    The handshake fails before the request is written, so a server that
+    can't prove who it is never sees the key."""
+    await _wait_for_clock()
+    host = url.split("/")[2]
+    first = _group_for.get(host, 0)
+    groups = [first] + [i for i in range(len(roots.GROUPS)) if i != first]
+    for group in groups:
+        try:
+            reply = await _http_request(method, url, headers, body, timeout, user_agent,
+                                        _tls_context(group))
+        except ValueError as e:
+            # mbedTLS lists every reason, one a line.
+            reason = str(e)
+            if "certificate" not in reason:
+                raise
+            if "trusted CA" in reason:
+                continue        # perhaps another group knows the issuer
+            if "expired" in reason or "future" in reason:
+                raise CertificateError("%s has a certificate with the wrong dates" % host)
+            raise CertificateError("%s has a certificate for another site" % host)
+        _group_for[host] = group
+        return reply
+    raise CertificateError("%s could not prove who it is, so nothing was sent" % host)
+
+
+async def _http_request(method, url, headers, body, timeout, user_agent, sslctx=None):
     import aiohttp
 
-    sslctx = None
-    if url.lower().startswith("https"):
-        import ssl
-        sslctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        sslctx.verify_mode = ssl.CERT_OPTIONAL
     # The session's base headers carry the User-Agent: aiohttp merges base
     # and per-request headers with dict(**a, **b), which raises on a key
     # present in both, so it cannot be overridden per request.
@@ -84,12 +166,16 @@ def _loads(data):
 def _reply_epoch(headers):
     """Unix time of a reply: its Date header, or else the badge clock."""
     now = core.parse_http_date(headers.get("date"))
-    if now is None:
-        import sys
-        import time
-        now = time.time()
-        if sys.platform == "esp32":
-            now += 946684800        # its clock counts from 2000, not 1970
+    return _clock_epoch() if now is None else now
+
+
+def _clock_epoch():
+    """The device clock as Unix time."""
+    import sys
+    import time
+    now = time.time()
+    if sys.platform == "esp32":
+        now += 946684800            # its clock counts from 2000, not 1970
     return now
 
 
@@ -97,6 +183,8 @@ def describe_error(e):
     """'Timed out' for the empty-message exceptions MicroPython raises for
     connect/read timeouts, otherwise the exception's own text."""
     text = str(e)
+    if isinstance(e, OSError) and text.lstrip("-").isdigit():
+        return "Could not connect (error %s)" % text
     if text:
         return text
     name = type(e).__name__
@@ -317,8 +405,10 @@ async def fetch_all(sources):
             records = await source.fetch()
         except Exception as e:
             logger.warning("%s fetch failed: %s", source.name, e)
-            records = [core.error_record(source.id, source.name,
-                                         "Network error: " + describe_error(e))]
+            text = describe_error(e)
+            if not isinstance(e, CertificateError):
+                text = "Network error: " + text
+            records = [core.error_record(source.id, source.name, text)]
         results.append((source.id, records))
     return results
 
