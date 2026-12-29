@@ -102,6 +102,16 @@ def _num(value, default=None):
         return default
 
 
+def _epoch(value):
+    """Unix seconds as an int, or None. Never by way of a float: a badge's
+    floats have 24 bits, which is one step per 128 seconds for today's
+    dates."""
+    try:
+        return int(str(value).split(".")[0])
+    except ValueError:
+        return None
+
+
 def normalize_meter(obj):
     """Validate a meter that arrived as JSON (bridge or custom server)."""
     if not isinstance(obj, dict):
@@ -402,10 +412,10 @@ def claude_from_headers(headers, now_epoch, pid="claude", name="Claude"):
         return None if v is None else v * 100.0
 
     def reset(key):
-        ts = _num(h.get(_CLAUDE_PREFIX + key + "-reset"))
+        ts = _epoch(h.get(_CLAUDE_PREFIX + key + "-reset"))
         if ts is None or now_epoch is None:
             return None
-        return max(0, int(ts - now_epoch))
+        return max(0, ts - int(now_epoch))
 
     session = util("5h")
     if session is not None:
